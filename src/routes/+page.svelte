@@ -1,6 +1,66 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
+  import AppLauncher from "#lib/components/AppLauncher.svelte";
+  import PowerMenu from "#lib/components/PowerMenu.svelte";
+
+  let launcherOpen = $state(false);
+  let powerMenuOpen = $state(false);
+  let overlayActive = false;
+  let startIcon = $state("");
+  let defaultStartIcon = $state("/win10/blue_win10.svg");
+
+  async function loadStartIconSettings() {
+    try {
+      const [defIcon, savedIcon] = await Promise.all([
+        invoke<string>("get_default_start_icon"),
+        invoke<string>("get_start_icon"),
+      ]);
+      defaultStartIcon = defIcon;
+      startIcon = savedIcon;
+    } catch (e) {
+      console.error("Failed to load start icon settings", e);
+      if (!startIcon) startIcon = defaultStartIcon;
+    }
+  }
+
+  function syncOverlayFocus(restoreFocus = false) {
+    const nextActive = launcherOpen || powerMenuOpen;
+    if (overlayActive === nextActive) return;
+    overlayActive = nextActive;
+    invoke("set_launcher_open", { open: nextActive, restoreFocus }).catch(
+      (e) => {
+        console.error("Failed to toggle overlay focus state", e);
+      }
+    );
+  }
+
+  function setLauncherOpen(next: boolean, restoreFocus = false) {
+    if (next) powerMenuOpen = false;
+    launcherOpen = next;
+    syncOverlayFocus(restoreFocus);
+  }
+
+  function toggleLauncher() {
+    setLauncherOpen(!launcherOpen, true);
+  }
+
+  function setPowerMenuOpen(next: boolean, restoreFocus = false) {
+    if (next) launcherOpen = false;
+    powerMenuOpen = next;
+    syncOverlayFocus(restoreFocus);
+  }
+
+  function togglePowerMenu() {
+    setPowerMenuOpen(!powerMenuOpen, true);
+  }
+
+  function openSettings(page: "wifi" | "bluetooth" | "battery") {
+    invoke("open_settings_page", { page }).catch((e) => {
+      console.error(`Failed to open ${page} settings`, e);
+    });
+  }
 
   function syncLayout() {
     // 1. Sync interactive regions for selective click-through
@@ -69,6 +129,7 @@
   type BluetoothInfo = {
     status: string;
     device_name: string | null;
+    connected_count: number;
     error_code: number | null;
   };
 
@@ -103,15 +164,46 @@
   }
 
   onMount(() => {
+    // Fetch the initial information on mount
+    loadStartIconSettings();
     refreshWiFi();
     refreshBluetooth();
     refreshBattery();
+
+    // Listen to the background changes from the RUST Backend
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+
+    Promise.all([
+      listen<WifiInfo>("wifi-updated", (e) => {
+        wifi = e.payload;
+      }),
+      listen<BluetoothInfo>("bluetooth-updated", (e) => {
+        bluetooth = e.payload;
+      }),
+      listen<BatteryInfo>("battery-updated", (e) => {
+        battery = e.payload;
+      }),
+    ]).then((fns) => {
+      if (cancelled) {
+        fns.forEach((unlisten) => unlisten());
+      } else {
+        unlisteners.push(...fns);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unlisteners.forEach((unlisten) => unlisten());
+    };
   });
 </script>
 
 <div class="w-screen h-screen flex flex-col overflow-hidden select-none">
   <!-- // Top Bar -->
-  <div class="bg-(--bg) w-full h-[1%] interactive top-bar">
+  <div
+    class="bg-(--bg) w-full h-[1%] min-h-[10px] shrink-0 overflow-hidden interactive top-bar"
+  >
     <div>&#x200B;</div>
   </div>
 
@@ -123,21 +215,40 @@
       <!-- Top Logo -->
       <div
         class="relative group cursor-pointer flex items-center justify-center"
+        onclick={toggleLauncher}
+        onkeydown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            toggleLauncher();
+          }
+        }}
+        role="button"
+        tabindex="0"
+        aria-label="Open App Launcher"
+        aria-expanded={launcherOpen}
       >
         <div class="w-full flex items-center justify-center pt-2">
-          <img
-            src="/win10/pride_win10.svg"
-            alt="logo"
-            class="w-7 h-7 object-contain"
-          />
+          {#if startIcon}
+            <img
+              src={startIcon}
+              alt="logo"
+              class="w-7 h-7 object-contain transition-transform duration-150 group-hover:scale-105 {launcherOpen
+                ? 'scale-95 opacity-90'
+                : ''}"
+            />
+          {:else}
+            <div class="w-7 h-7"></div>
+          {/if}
         </div>
-        <div
-          class="absolute left-full ml-3 top-1/2 -translate-y-1/2 opacity-0 scale-95 pointer-events-none group-hover:opacity-100 group-hover:scale-100 transition-all duration-150 flex flex-col gap-1 bg-[#1e1e1e]/95 border border-white/10 rounded-xl p-3 shadow-2xl min-w-20 z-50 select-none whitespace-nowrap"
-        >
-          <div class="flex items-center justify-between">
-            <span class="text-[12px] font-semibold text-white">Start Menu</span>
+        {#if !launcherOpen}
+          <div
+            class="absolute left-full ml-3 top-1/2 -translate-y-1/2 opacity-0 scale-95 pointer-events-none group-hover:opacity-100 group-hover:scale-100 transition-all duration-150 flex flex-col gap-1 bg-[#1e1e1e]/95 border border-white/10 rounded-xl p-3 shadow-2xl min-w-20 z-50 select-none whitespace-nowrap"
+          >
+            <div class="flex items-center justify-between">
+              <span class="text-[12px] font-semibold text-white">Start Menu</span>
+            </div>
           </div>
-        </div>
+        {/if}
       </div>
 
       <!-- Bottom Nav Icons -->
@@ -151,8 +262,16 @@
           <div
             class="relative group cursor-pointer flex items-center justify-center"
             onmouseenter={refreshWiFi}
+            onclick={() => openSettings("wifi")}
+            onkeydown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                openSettings("wifi");
+              }
+            }}
             role="button"
             tabindex="0"
+            aria-label="Open Wi-Fi Settings"
           >
             <div
               class="w-5 h-5 bg-gray-100 group-hover:bg-white transition-colors hover:bg-red-500"
@@ -165,9 +284,9 @@
             >
               <div class="flex items-center justify-between gap-3">
                 <span class="text-[14px] font-semibold text-white">WiFi</span>
-                <span class="text-[10px] text-emerald-400 font-medium"
-                  >{wifi?.status ?? "Unknown"}</span
-                >
+                <span class="text-[10px] text-emerald-400 font-medium">
+                  {wifi?.status ?? "Unknown"}
+                </span>
               </div>
               <div class="text-[12px] text-gray-300 font-medium">
                 {wifi?.ssid ?? "Not Connected"}
@@ -179,8 +298,16 @@
           <div
             class="relative group cursor-pointer flex items-center justify-center"
             onmouseenter={refreshBluetooth}
+            onclick={() => openSettings("bluetooth")}
+            onkeydown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                openSettings("bluetooth");
+              }
+            }}
             role="button"
             tabindex="0"
+            aria-label="Open Bluetooth Settings"
           >
             <div
               class="w-5 h-5 bg-gray-100 group-hover:bg-white transition-colors hover:bg-red-500"
@@ -192,15 +319,24 @@
               class="absolute left-full ml-3 top-1/2 -translate-y-1/2 opacity-0 scale-95 pointer-events-none group-hover:opacity-100 group-hover:scale-100 transition-all duration-150 flex flex-col gap-1 bg-[#1e1e1e]/95 border border-white/10 rounded-xl p-3 shadow-2xl min-w-44 z-50 select-none whitespace-nowrap"
             >
               <div class="flex items-center justify-between gap-3">
-                <span class="text-[14px] font-semibold text-white"
-                  >Bluetooth</span
-                >
-                <span class="text-[10px] text-blue-400 font-medium"
-                  >{bluetooth?.status ?? "Off"}</span
-                >
+                <span class="text-[14px] font-semibold text-white">
+                  Bluetooth
+                </span>
+                <span class="text-[10px] text-blue-400 font-medium">
+                  {bluetooth?.status ?? "Off"}
+                </span>
               </div>
               <div class="text-[12px] text-gray-300 font-medium">
-                {bluetooth?.device_name ?? "No Device Connected"}
+                {#if bluetooth?.device_name}
+                  {bluetooth.device_name}{#if bluetooth.connected_count > 1}
+                    {" "}
+                    <span class="text-gray-400">
+                      + {bluetooth.connected_count - 1}
+                    </span>
+                  {/if}
+                {:else}
+                  No Device Connected
+                {/if}
               </div>
             </div>
           </div>
@@ -208,6 +344,17 @@
           <!-- Battery -->
           <div
             class="relative group cursor-pointer flex items-center justify-center"
+            onmouseenter={refreshBattery}
+            onclick={() => openSettings("battery")}
+            onkeydown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                openSettings("battery");
+              }
+            }}
+            role="button"
+            tabindex="0"
+            aria-label="Open Battery Settings"
           >
             <div
               class="w-5 h-5 bg-gray-100 group-hover:bg-white transition-colors hover:bg-red-500"
@@ -247,18 +394,35 @@
         <!-- Power Off Button -->
         <div
           class="relative group cursor-pointer flex items-center justify-center"
+          onclick={togglePowerMenu}
+          onkeydown={(e) => {
+            if (powerMenuOpen || launcherOpen) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              togglePowerMenu();
+            }
+          }}
+          role="button"
+          tabindex="0"
+          aria-label="Open Power Options"
+          aria-expanded={powerMenuOpen}
         >
           <div
-            class="w-5 h-5 bg-red-300 group-hover:bg-red-500 transition-colors"
+            class="w-5 h-5 bg-red-300 group-hover:bg-red-500 transition-colors {powerMenuOpen
+              ? 'bg-red-500'
+              : ''}"
             style="-webkit-mask: url('navBar/power_off.svg') no-repeat center / contain; mask: url('navBar/power_off.svg') no-repeat center / contain;"
           ></div>
-          <!-- Power Hover Card -->
-          <div
-            class="absolute left-full ml-3 top-1/2 -translate-y-1/2 opacity-0 scale-95 pointer-events-none group-hover:opacity-100 group-hover:scale-100 transition-all duration-150 flex flex-col gap-1 bg-[#1e1e1e]/95 border border-white/10 rounded-xl px-3 py-2 shadow-2xl min-w-28 z-50 select-none whitespace-nowrap"
-          >
-            <span class="text-xs font-semibold text-red-400">Power Options</span
+          {#if !powerMenuOpen}
+            <!-- Power Hover Card -->
+            <div
+              class="absolute left-full ml-3 top-1/2 -translate-y-1/2 opacity-0 scale-95 pointer-events-none group-hover:opacity-100 group-hover:scale-100 transition-all duration-150 flex flex-col gap-1 bg-[#1e1e1e]/95 border border-white/10 rounded-xl px-3 py-2 shadow-2xl min-w-28 z-50 select-none whitespace-nowrap"
             >
-          </div>
+              <span class="text-xs font-semibold text-red-400">
+                Power Options
+              </span>
+            </div>
+          {/if}
         </div>
       </div>
     </div>
@@ -299,7 +463,22 @@
   </div>
 
   <!-- // Bottom Bar -->
-  <div class="bg-(--bg) h-[1%] min-h-[10px] w-full interactive bottom-bar">
+  <div
+    class="bg-(--bg) h-[1%] min-h-[10px] shrink-0 overflow-hidden w-full interactive bottom-bar"
+  >
     <div>&#x200B;</div>
   </div>
 </div>
+
+<AppLauncher
+  open={launcherOpen}
+  currentIcon={startIcon}
+  defaultIcon={defaultStartIcon}
+  onIconChange={(icon) => (startIcon = icon)}
+  onClose={(restoreFocus) => setLauncherOpen(false, restoreFocus)}
+/>
+
+<PowerMenu
+  open={powerMenuOpen}
+  onClose={(restoreFocus) => setPowerMenuOpen(false, restoreFocus)}
+/>

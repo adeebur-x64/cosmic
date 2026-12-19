@@ -8,9 +8,9 @@
   },
   "bundle": {
     "active": true,
-    "category": "DeveloperTool",
-    "copyright": "",
-    "targets": "all",
+    "category": "Utility",
+    "copyright": "© 2026 adeebur",
+    "targets": ["nsis", "msi"],
     "externalBin": [],
     "icon": [
       "icons/32x32.png",
@@ -24,7 +24,7 @@
       "digestAlgorithm": "sha256",
       "timestampUrl": ""
     },
-    "longDescription": "",
+    "longDescription": "a lightweight, desktop overlay for Windows featuring rounded inner desktop corners, live wi-fi, bluetooth, and battery status cards, an app launcher, and a custom power off menu. recreation of caelestia shell.",
     "macOS": {
       "entitlements": null,
       "exceptionDomain": "",
@@ -33,7 +33,7 @@
       "signingIdentity": null
     },
     "resources": [],
-    "shortDescription": "",
+    "shortDescription": "a caelestia shell recreation for windows",
     "linux": {
       "deb": {
         "depends": []
@@ -43,7 +43,7 @@
   "productName": "cosmic",
   "mainBinaryName": "cosmic",
   "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "identifier": "com.cosmic.adeebur",
   "plugins": {},
   "app": {
     "windows": [
@@ -61,7 +61,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https://asset.localhost data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost"
     }
   }
 }

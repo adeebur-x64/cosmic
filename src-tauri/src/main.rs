@@ -1,15 +1,17 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod launcher;
+
 use std::{
     sync::{
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         Mutex,
     },
     thread,
     time::Duration,
 };
-use tauri::{window::Color, Manager};
+use tauri::{window::Color, Emitter, Manager};
 
 #[cfg(target_os = "windows")]
 use windows::Win32::{
@@ -27,7 +29,7 @@ use windows::Win32::{
     },
     UI::{
         Controls::MARGINS,
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_LBUTTON},
         Shell::{
             SHAppBarMessage, SHQueryUserNotificationState, APPBARDATA, ABE_BOTTOM, ABE_LEFT,
             ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
@@ -37,7 +39,7 @@ use windows::Win32::{
             CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
             GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
             GetShellWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SendNotifyMessageW, SetWindowLongPtrW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SendNotifyMessageW, SetForegroundWindow,
             SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, GA_ROOT, GWLP_WNDPROC,
             GWL_EXSTYLE, GWL_STYLE, HMENU, HWND_BOTTOM, HWND_BROADCAST, HWND_NOTOPMOST,
             HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SPIF_UPDATEINIFILE, SPI_GETWORKAREA,
@@ -54,6 +56,25 @@ use windows::Win32::{
 static PREV_WND_PROC: AtomicIsize = AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
 static OUR_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static PREV_FG_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+unsafe fn set_window_long_ptr(
+    hwnd: HWND,
+    index: windows::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX,
+    new_long: isize,
+) -> isize {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, new_long)
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        SetWindowLongW(hwnd, index, new_long as i32) as isize
+    }
+}
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn custom_wnd_proc(
@@ -63,19 +84,17 @@ unsafe extern "system" fn custom_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        // Prevent Windows from drawing any non-client title bar / caption / borders
         WM_NCPAINT => LRESULT(0),
-
-        // Prevent DefWindowProc from painting the active or inactive caption gradient
         WM_NCACTIVATE => LRESULT(1),
-
-        // Prevent background erasure artifacts
         WM_ERASEBKGND => LRESULT(1),
 
-        // Prevent window activation on mouse click so it acts like a background tool (never steals focus)
-        WM_MOUSEACTIVATE => LRESULT(3), // MA_NOACTIVATE: process click without activating window
-
-        // Ensure the client area covers the entire window rectangle with 0 non-client margins
+        WM_MOUSEACTIVATE => {
+            if LAUNCHER_OPEN.load(Ordering::Relaxed) {
+                LRESULT(1) 
+            } else {
+                LRESULT(3)
+            }
+        }
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
                 LRESULT(0)
@@ -133,6 +152,74 @@ fn update_interactive_regions(regions: Vec<InteractiveRect>) {
 #[tauri::command]
 fn set_click_through(window: tauri::WebviewWindow, ignore: bool) {
     let _ = window.set_ignore_cursor_events(ignore);
+}
+
+#[tauri::command]
+fn set_launcher_open(window: tauri::WebviewWindow, open: bool, restore_focus: Option<bool>) {
+    LAUNCHER_OPEN.store(open, Ordering::Relaxed);
+
+    #[cfg(target_os = "windows")]
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = HWND(raw_hwnd.0 as isize);
+        unsafe {
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if open {
+                let fg = GetForegroundWindow();
+                if fg.0 != 0 && fg != hwnd {
+                    PREV_FG_HWND.store(fg.0, Ordering::Relaxed);
+                }
+
+                // Allow window activation temporarily so the Spotlight search input accepts keyboard focus
+                let new_ex_style = ex_style & !(WS_EX_NOACTIVATE.0 as i32);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex_style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                );
+                let _ = window.set_ignore_cursor_events(false);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+                let _ = window.set_focus();
+            } else {
+                // Restore non-activating background tool behavior
+                let new_ex_style = ex_style | (WS_EX_NOACTIVATE.0 as i32);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex_style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                let _ = window.set_ignore_cursor_events(true);
+
+                if restore_focus.unwrap_or(false) {
+                    let prev = HWND(PREV_FG_HWND.swap(0, Ordering::Relaxed));
+                    if prev.0 != 0 && prev != hwnd && IsWindowVisible(prev).as_bool() {
+                        let _ = SetForegroundWindow(prev);
+                    }
+                } else {
+                    PREV_FG_HWND.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = restore_focus;
+        let _ = window.set_ignore_cursor_events(!open);
+        if open {
+            let _ = window.set_focus();
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -255,14 +342,12 @@ unsafe fn should_confine_window(hwnd: HWND, our_hwnd: HWND) -> bool {
         return false;
     }
 
-    // Ignore registered appbars
     if let Ok(lock) = REGISTERED_APPBARS.lock() {
         if lock.contains(&hwnd) {
             return false;
         }
     }
 
-    // Filter out Windows shell, taskbars, toolbars, popups, and menus
     let mut class_buf = [0u16; 256];
     let len = GetClassNameW(hwnd, &mut class_buf);
     if len > 0 {
@@ -281,7 +366,6 @@ unsafe fn should_confine_window(hwnd: HWND, our_hwnd: HWND) -> bool {
         }
     }
 
-    // Filter by window style: ignore child windows, tool windows
     let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
 
@@ -299,7 +383,6 @@ unsafe fn confine_window_to_rect(hwnd: HWND, target_area: &RECT, is_maximized: b
         return;
     }
 
-    // Get true visible frame bounds (excluding invisible DWM drop shadow margins)
     let mut frame_rect = RECT::default();
     let has_frame = DwmGetWindowAttribute(
         hwnd,
@@ -326,7 +409,6 @@ unsafe fn confine_window_to_rect(hwnd: HWND, target_area: &RECT, is_maximized: b
     let target_bottom = target_area.bottom;
 
     if is_maximized {
-        // If window is maximized, its visual bounds must match target_area
         let tolerance = 4;
         let is_misaligned = (f_left - target_left).abs() > tolerance
             || (f_top - target_top).abs() > tolerance
@@ -350,7 +432,6 @@ unsafe fn confine_window_to_rect(hwnd: HWND, target_area: &RECT, is_maximized: b
             );
         }
     } else {
-        // Floating window: check if it breaches any of the 4 borders
         let w = f_right - f_left;
         let h = f_bottom - f_top;
         let max_w = target_right - target_left;
@@ -375,7 +456,6 @@ unsafe fn confine_window_to_rect(hwnd: HWND, target_area: &RECT, is_maximized: b
             clamped_y = target_bottom - clamped_h;
         }
 
-        // If visual bounds changed, apply the new position
         if clamped_x != f_left || clamped_y != f_top || clamped_w != w || clamped_h != h {
             let new_win_x = clamped_x - diff_left;
             let new_win_y = clamped_y - diff_top;
@@ -440,7 +520,10 @@ fn set_work_area(rect: WorkAreaRect) {
     unsafe {
         attach_to_default_desktop();
 
-        let mut orig_lock = ORIGINAL_WORK_AREA.lock().unwrap();
+        let mut orig_lock = match ORIGINAL_WORK_AREA.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
         let orig = if let Some(saved) = *orig_lock {
             saved
         } else {
@@ -466,8 +549,6 @@ fn set_work_area(rect: WorkAreaRect) {
                 default_rect
             }
         };
-
-        // Intersect with original work area to strictly respect existing system taskbars
         let mut new_rect = RECT {
             left: rect.left.max(orig.left),
             top: rect.top.max(orig.top),
@@ -487,9 +568,6 @@ fn set_work_area(rect: WorkAreaRect) {
             }
             *current_lock = Some(new_rect);
         }
-
-        // 1. Register official Windows AppBars for all 4 edges so Electron/Chromium (Discord, Antigravity IDE, Chrome, VS Code)
-        // receive the native Windows Shell AppBar reservation and dynamically maximize strictly inside <main>
         clear_appbars();
 
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
@@ -517,24 +595,18 @@ fn set_work_area(rect: WorkAreaRect) {
         if let Ok(mut lock) = REGISTERED_APPBARS.lock() {
             *lock = appbars;
         }
-
-        // 2. Also update SPI_SETWORKAREA
         let _ = SystemParametersInfoW(
             SPI_SETWORKAREA,
             0,
             Some(&mut new_rect as *mut RECT as *mut std::ffi::c_void),
             SPIF_UPDATEINIFILE,
         );
-
-        // 3. Broadcast setting change asynchronously
         let _ = SendNotifyMessageW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
             WPARAM(SPI_SETWORKAREA.0 as usize),
             LPARAM(0),
         );
-
-        // 4. Immediately confine any already open floating or misaligned application windows
         confine_all_windows(&new_rect);
     }
 }
@@ -581,8 +653,6 @@ fn is_foreground_fullscreen(our_hwnd: HWND) -> bool {
         if target == our_hwnd || target == GetDesktopWindow() || target == GetShellWindow() {
             return false;
         }
-
-        // Ignore Windows taskbar, desktop background, and internal AppBars
         let mut class_buf = [0u16; 256];
         let len = GetClassNameW(target, &mut class_buf);
         if len > 0 {
@@ -606,17 +676,11 @@ fn is_foreground_fullscreen(our_hwnd: HWND) -> bool {
                 }
             }
         }
-
-        // 1. Check DirectX / Presentation state (Exclusive Fullscreen Games)
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 return true;
             }
         }
-
-        // 2. Geometry check: Check if target window covers or exceeds the entire monitor
-        // Standard maximized applications are confined within our AppBars (rcWork) and NEVER cover the monitor.
-        // True fullscreen applications (YouTube video, VLC, full-screen games, F11) cover rcMonitor completely.
         let mut win_rect = RECT::default();
         if GetWindowRect(target, &mut win_rect).is_err() {
             return false;
@@ -665,7 +729,7 @@ fn is_foreground_fullscreen(our_hwnd: HWND) -> bool {
 #[cfg(target_os = "windows")]
 use windows::Win32::NetworkManagement::WiFi::*;
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WifiInfo {
     pub status: String,
     pub ssid: Option<String>,
@@ -771,8 +835,6 @@ fn get_wifi_status_native() -> WifiInfo {
 
         for i in 0..count {
             let interface = &*interfaces.add(i);
-
-            // Check whether this interface is connected.
             if interface.isState == wlan_interface_state_connected {
                 connected = true;
 
@@ -813,8 +875,6 @@ fn get_wifi_status_native() -> WifiInfo {
 
                 continue;
             }
-
-            // Check physical and software radio state.
             let mut size = 0u32;
             let mut data = null_mut();
             let mut opcode_type = WLAN_OPCODE_VALUE_TYPE(0);
@@ -886,10 +946,11 @@ fn get_wifi_status() -> WifiInfo {
     }
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BluetoothInfo {
     status: String,
     device_name: Option<String>,
+    connected_count: usize,
     error_code: Option<u32>,
 }
 
@@ -903,8 +964,6 @@ fn get_bluetooth_status_native() -> BluetoothInfo {
 
     let mut radio_found = false;
     let mut radio_on = false;
-
-    // 1. Check if Bluetooth radio adapter is enabled / available
     if let Ok(radios_op) = Radio::GetRadiosAsync() {
         if let Ok(radios) = radios_op.get() {
             for radio in radios {
@@ -922,6 +981,7 @@ fn get_bluetooth_status_native() -> BluetoothInfo {
         return BluetoothInfo {
             status: "Unavailable".into(),
             device_name: None,
+            connected_count: 0,
             error_code: None,
         };
     }
@@ -930,39 +990,25 @@ fn get_bluetooth_status_native() -> BluetoothInfo {
         return BluetoothInfo {
             status: "Off".into(),
             device_name: None,
+            connected_count: 0,
             error_code: None,
         };
     }
+    let mut connected_devices: Vec<String> = Vec::new();
+    let selectors = [
+        BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+        BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+    ];
 
-    // 2. Query actively connected devices (both Classic Bluetooth and BLE)
-    let mut connected_device: Option<String> = None;
-
-    if let Ok(selector) = BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected) {
-        if let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) {
-            if let Ok(devices) = op.get() {
-                for dev in devices {
-                    if let Ok(name) = dev.Name() {
-                        let name_str = name.to_string();
-                        if !name_str.trim().is_empty() {
-                            connected_device = Some(name_str);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if connected_device.is_none() {
-        if let Ok(selector) = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected) {
+    for selector_res in selectors {
+        if let Ok(selector) = selector_res {
             if let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) {
                 if let Ok(devices) = op.get() {
                     for dev in devices {
                         if let Ok(name) = dev.Name() {
-                            let name_str = name.to_string();
-                            if !name_str.trim().is_empty() {
-                                connected_device = Some(name_str);
-                                break;
+                            let name_str = name.to_string().trim().to_string();
+                            if !name_str.is_empty() && !connected_devices.contains(&name_str) {
+                                connected_devices.push(name_str);
                             }
                         }
                     }
@@ -971,7 +1017,10 @@ fn get_bluetooth_status_native() -> BluetoothInfo {
         }
     }
 
-    let status = if connected_device.is_some() {
+    let connected_count = connected_devices.len();
+    let first_device = connected_devices.into_iter().next();
+
+    let status = if first_device.is_some() {
         "Connected"
     } else {
         "On"
@@ -979,7 +1028,8 @@ fn get_bluetooth_status_native() -> BluetoothInfo {
 
     BluetoothInfo {
         status: status.into(),
-        device_name: connected_device,
+        device_name: first_device,
+        connected_count,
         error_code: None,
     }
 }
@@ -994,12 +1044,13 @@ fn get_bluetooth_status() -> BluetoothInfo {
         return BluetoothInfo {
             status: "unknown".into(),
             device_name: None,
+            connected_count: 0,
             error_code: None,
         }
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BatteryInfo {
     pub has_battery: bool,
     pub percentage: Option<u8>,
@@ -1079,16 +1130,288 @@ fn get_battery_status() -> BatteryInfo {
     }
 }
 
+#[tauri::command]
+fn run_power_action(app: tauri::AppHandle, action: String) -> Result<(), String> {
+    if action == "quit" {
+        restore_work_area();
+        app.exit(0);
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        use windows::Win32::Foundation::BOOLEAN;
+        use windows::Win32::System::Power::SetSuspendState;
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        match action.as_str() {
+            "shutdown" => {
+                Command::new("shutdown")
+                    .args(["/s", "/t", "0"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("Failed to initiate shutdown: {}", e))?;
+                Ok(())
+            }
+            "restart" => {
+                Command::new("shutdown")
+                    .args(["/r", "/t", "0"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("Failed to initiate restart: {}", e))?;
+                Ok(())
+            }
+            "sleep" => {
+                use windows::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
+                use windows::Win32::UI::WindowsAndMessaging::{SC_MONITORPOWER, WM_SYSCOMMAND};
+
+                let mut caps = SYSTEM_POWER_CAPABILITIES::default();
+                let is_modern_standby = unsafe { GetPwrCapabilities(&mut caps) }.as_bool()
+                    && caps.AoAc.as_bool()
+                    && !caps.SystemS3.as_bool();
+
+                if is_modern_standby {
+                    let raw_hwnd = OUR_HWND.load(Ordering::Relaxed);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(350));
+                        let target = if raw_hwnd != 0 {
+                            HWND(raw_hwnd)
+                        } else {
+                            HWND_BROADCAST
+                        };
+                        unsafe {
+                            let _ = SendNotifyMessageW(
+                                target,
+                                WM_SYSCOMMAND,
+                                WPARAM(SC_MONITORPOWER as usize),
+                                LPARAM(2),
+                            );
+                        }
+                    });
+                    Ok(())
+                } else {
+                    let ok =
+                        unsafe { SetSuspendState(BOOLEAN(0), BOOLEAN(0), BOOLEAN(0)) }.as_bool();
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err("Failed to put system to sleep".into())
+                    }
+                }
+            }
+            "hibernate" => {
+                let ok = unsafe { SetSuspendState(BOOLEAN(1), BOOLEAN(0), BOOLEAN(0)) }.as_bool();
+                if ok {
+                    Ok(())
+                } else {
+                    Err("Failed to hibernate system".into())
+                }
+            }
+            other => Err(format!("Unknown power action: {}", other)),
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = action;
+        Err("Power actions are only supported on Windows".into())
+    }
+}
+
+#[tauri::command]
+fn open_settings_page(page: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+        let uri = match page.as_str() {
+            "wifi" => "ms-settings:network-wifi",
+            "bluetooth" => "ms-settings:bluetooth",
+            "battery" => "ms-settings:batterysaver-settings",
+            other => return Err(format!("Unknown settings page: {}", other)),
+        };
+
+        let target = HSTRING::from(uri);
+        let verb = windows::core::w!("open");
+        let res = unsafe { ShellExecuteW(HWND(0), verb, &target, None, None, SW_SHOWNORMAL) };
+        if res.0 <= 32 {
+            Err(format!("Failed to open {}: code {}", uri, res.0))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = page;
+        Err("Settings shortcuts are only supported on Windows".into())
+    }
+}
+
+const ALLOWED_START_ICONS: &[&str] = &[
+    "/win10/blue_win10.svg",
+    "/win10/white_win10.svg",
+    "/win10/pride_win10.svg",
+    "/win11/blue_win11.svg",
+    "/win11/white_win11.svg",
+    "/win11/pride_win11.svg",
+];
+
+#[cfg(target_os = "windows")]
+fn detect_default_start_icon() -> &'static str {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+    }
+
+    let mut info = OsVersionInfoW {
+        dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status == 0 && info.dw_build_number >= 22000 {
+        "/win11/blue_win11.svg"
+    } else {
+        "/win10/blue_win10.svg"
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_default_start_icon() -> &'static str {
+    "/win10/blue_win10.svg"
+}
+
+fn settings_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("settings.json"))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AppSettings {
+    start_icon: String,
+}
+
+#[tauri::command]
+fn get_default_start_icon() -> String {
+    detect_default_start_icon().to_string()
+}
+
+#[tauri::command]
+fn get_start_icon(app: tauri::AppHandle) -> String {
+    if let Some(path) = settings_file_path(&app) {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(settings) = serde_json::from_str::<AppSettings>(&content) {
+                if ALLOWED_START_ICONS.contains(&settings.start_icon.as_str()) {
+                    return settings.start_icon;
+                }
+            }
+        }
+    }
+    detect_default_start_icon().to_string()
+}
+
+#[tauri::command]
+fn save_start_icon(app: tauri::AppHandle, icon: String) -> Result<String, String> {
+    if !ALLOWED_START_ICONS.contains(&icon.as_str()) {
+        return Err(format!("Unsupported icon path: {}", icon));
+    }
+    let path = settings_file_path(&app)
+        .ok_or_else(|| "Could not resolve app config directory".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create config directory: {}", e))?;
+    }
+    let settings = AppSettings {
+        start_icon: icon.clone(),
+    };
+    let json = serde_json::to_string_pretty(&settings)
+        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
+    std::fs::write(&path, json).map_err(|e| format!("Failed to write settings: {}", e))?;
+    Ok(icon)
+}
+
+#[cfg(target_os = "windows")]
+struct InstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance() -> Option<InstanceGuard> {
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    unsafe {
+        let mutex = CreateMutexW(
+            None,
+            false,
+            windows::core::w!("Local\\CosmicDesktopShellSingleInstance"),
+        )
+        .ok()?;
+
+        if let Err(err) = GetLastError() {
+            if err.code() == ERROR_ALREADY_EXISTS.to_hresult() {
+                let _ = windows::Win32::Foundation::CloseHandle(mutex);
+                return None;
+            }
+        }
+
+        Some(InstanceGuard(mutex))
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    let _instance_guard = match acquire_single_instance() {
+        Some(guard) => guard,
+        None => return,
+    };
+
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             set_click_through,
+            set_launcher_open,
             update_interactive_regions,
             set_work_area,
             restore_work_area,
             get_wifi_status,
             get_bluetooth_status,
-            get_battery_status
+            get_battery_status,
+            launcher::get_installed_apps,
+            launcher::get_app_icons,
+            launcher::launch_app,
+            run_power_action,
+            open_settings_page,
+            get_default_start_icon,
+            get_start_icon,
+            save_start_icon
         ])
         .on_window_event(|_window, event| {
             if let tauri::WindowEvent::Destroyed = event {
@@ -1109,7 +1432,6 @@ fn main() {
                     OUR_HWND.store(raw_hwnd.0 as isize, Ordering::Relaxed);
 
                     unsafe {
-                        // 1. Strip all caption, title bar, frame, and border styles; enforce pure WS_POPUP
                         let style = GetWindowLongW(hwnd, GWL_STYLE);
                         let clean_style = (style
                             & !(WS_CAPTION.0 as i32
@@ -1119,16 +1441,11 @@ fn main() {
                                 | WS_SYSMENU.0 as i32))
                             | WS_POPUP.0 as i32;
                         SetWindowLongW(hwnd, GWL_STYLE, clean_style);
-
-                        // 2. Extended styles: WS_EX_TOOLWINDOW (hides from Alt+Tab and taskbar)
-                        // and WS_EX_NOACTIVATE (never steals focus, prevents Windows Focus Mode / Focus Assist)
                         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
                         let clean_ex_style = (ex_style & !(WS_EX_APPWINDOW.0 as i32))
                             | WS_EX_TOOLWINDOW.0 as i32
                             | WS_EX_NOACTIVATE.0 as i32;
                         SetWindowLongW(hwnd, GWL_EXSTYLE, clean_ex_style);
-
-                        // 3. Disable DWM non-client rendering policy so DWM never paints a non-client frame
                         let policy = DWMNCRP_DISABLED;
                         let _ = DwmSetWindowAttribute(
                             hwnd,
@@ -1136,8 +1453,6 @@ fn main() {
                             &policy as *const _ as *const std::ffi::c_void,
                             std::mem::size_of_val(&policy) as u32,
                         );
-
-                        // 4. Clear any extended DWM frame margins (reset to 0 on all edges)
                         let margins = MARGINS {
                             cxLeftWidth: 0,
                             cxRightWidth: 0,
@@ -1145,16 +1460,12 @@ fn main() {
                             cyBottomHeight: 0,
                         };
                         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-                        // 5. Subclass the window to intercept WM_NCPAINT, WM_NCACTIVATE, WM_ERASEBKGND, WM_NCCALCSIZE, WM_MOUSEACTIVATE
-                        let prev = SetWindowLongPtrW(
+                        let prev = set_window_long_ptr(
                             hwnd,
                             GWLP_WNDPROC,
                             custom_wnd_proc as *const () as usize as isize,
                         );
                         PREV_WND_PROC.store(prev, Ordering::Relaxed);
-
-                        // 6. Size and position the window to seamlessly cover the monitor without OS fullscreen
                         let (x, y, w, h) = if let Ok(Some(mon)) = window.current_monitor() {
                             let p = mon.position();
                             let s = mon.size();
@@ -1162,8 +1473,6 @@ fn main() {
                         } else {
                             (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
                         };
-
-                        // Start with HWND_TOPMOST so borders float above normal desktop windows
                         let _ = SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
@@ -1175,11 +1484,6 @@ fn main() {
                         );
                     }
                 }
-
-                // Dynamic background loop:
-                // 1. Hit-testing: cursor over interactive region -> capture clicks; cursor over <main> -> pass clicks through.
-                // 2. Fullscreen monitor: always on top unless an actual fullscreen / borderless windowed game is active.
-                // 3. Active Window Confinement: keeps all application windows strictly inside <main> desktop area.
                 let win_clone = window.clone();
                 thread::spawn(move || {
                     #[cfg(target_os = "windows")]
@@ -1187,7 +1491,6 @@ fn main() {
 
                     let mut is_interactive_state = false;
                     let mut last_fg = HWND(0);
-                    // Default to click-through on start
                     let _ = win_clone.set_ignore_cursor_events(true);
 
                     #[cfg(target_os = "windows")]
@@ -1203,8 +1506,13 @@ fn main() {
                         #[cfg(not(target_os = "windows"))]
                         let has_fullscreen_app = false;
 
-                        // 1. Cursor Hit-Testing (only when NOT in fullscreen, ensuring clicks reach the video)
-                        if !has_fullscreen_app {
+                        let launcher_open = LAUNCHER_OPEN.load(Ordering::Relaxed);
+                        if launcher_open {
+                            if !is_interactive_state {
+                                is_interactive_state = true;
+                                let _ = win_clone.set_ignore_cursor_events(false);
+                            }
+                        } else if !has_fullscreen_app {
                             if let Ok(pos) = win_clone.cursor_position() {
                                 let scale = win_clone.scale_factor().unwrap_or(1.0);
                                 let logical_x = pos.x / scale;
@@ -1232,15 +1540,13 @@ fn main() {
                             is_interactive_state = false;
                             let _ = win_clone.set_ignore_cursor_events(true);
                         }
-
-                        // 2. Fullscreen Application / Borderless Window Detection & Z-Order Management
                         #[cfg(target_os = "windows")]
                         if let Some(hwnd) = raw_hwnd {
                             let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
                             let is_actually_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
                             let fg = unsafe { GetForegroundWindow() };
 
-                            if has_fullscreen_app {
+                            if has_fullscreen_app && !launcher_open {
                                 if is_actually_topmost {
                                     let _ = win_clone.set_always_on_top(false);
                                     unsafe {
@@ -1264,8 +1570,7 @@ fn main() {
                                         );
                                     }
                                 }
-                            } else {
-                                // If not topmost, or if foreground window changed, reaffirm topmost so borders & corner rounders stay above
+                            } else if !launcher_open {
                                 if !is_actually_topmost || (fg != last_fg && fg != hwnd && fg.0 != 0) {
                                     let _ = win_clone.set_always_on_top(true);
                                     unsafe {
@@ -1282,8 +1587,6 @@ fn main() {
                                 }
                             }
                             last_fg = fg;
-
-                            // Ensure our window stays perfectly positioned at (0, 0, screen_w, screen_h)
                             unsafe {
                                 let mut our_rect = RECT::default();
                                 if GetWindowRect(hwnd, &mut our_rect).is_ok() {
@@ -1313,9 +1616,7 @@ fn main() {
                                     }
                                 }
                             }
-
-                            // 3. Active Window Confinement
-                            if !has_fullscreen_app {
+                            if !has_fullscreen_app && !launcher_open {
                                 if let Ok(work_lock) = CURRENT_WORK_AREA.lock() {
                                     if let Some(target_area) = *work_lock {
                                         unsafe {
@@ -1334,6 +1635,34 @@ fn main() {
                         }
 
                         thread::sleep(Duration::from_millis(25));
+                    }
+                });
+                let app_handle = app.handle().clone();
+                thread::spawn(move || {
+                    let mut last_wifi: Option<WifiInfo> = None;
+                    let mut last_bt: Option<BluetoothInfo> = None;
+                    let mut last_bat: Option<BatteryInfo> = None;
+
+                    loop {
+                        let wifi = get_wifi_status();
+                        if last_wifi.as_ref() != Some(&wifi) {
+                            let _ = app_handle.emit("wifi-updated", &wifi);
+                            last_wifi = Some(wifi);
+                        }
+
+                        let bt = get_bluetooth_status();
+                        if last_bt.as_ref() != Some(&bt) {
+                            let _ = app_handle.emit("bluetooth-updated", &bt);
+                            last_bt = Some(bt);
+                        }
+
+                        let bat = get_battery_status();
+                        if last_bat.as_ref() != Some(&bat) {
+                            let _ = app_handle.emit("battery-updated", &bat);
+                            last_bat = Some(bat);
+                        }
+
+                        thread::sleep(Duration::from_secs(2));
                     }
                 });
             }
